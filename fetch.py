@@ -2,7 +2,7 @@
 # Collects the newspapers and sends them to the app (Sharp or Vazhi, set by SHARP_URL).
 # Order for each paper: its own feed -> Google News -> headlines read from its home page.
 # Logs only show counts and paper names, never what anyone follows.
-import concurrent.futures as cf, html, json, os, re, time, urllib.parse, urllib.request
+import concurrent.futures as cf, html, json, os, re, ssl, time, urllib.error, urllib.parse, urllib.request
 from email.utils import formatdate, parsedate_to_datetime
 
 APP = os.environ['SHARP_URL'].rstrip('/')
@@ -14,8 +14,27 @@ def http(url, body=None, timeout=25):
     if body is not None:
         h = {'x-key': KEY, 'content-type': 'application/json', 'user-agent': 'sharp-fetcher'}
     req = urllib.request.Request(url, data=body, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(4_000_000).decode('utf-8', 'replace')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(4_000_000).decode('utf-8', 'replace')
+    except urllib.error.URLError as e:
+        # Many small news sites forget part of their security certificate. Browsers cope; Python refuses.
+        # For reading a public newspaper page (nothing is sent) we accept it, but never when sending to the app.
+        if body is None and isinstance(getattr(e, 'reason', None), ssl.SSLCertVerificationError):
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as r:
+                return r.read(4_000_000).decode('utf-8', 'replace')
+        raise
+
+def why(e):
+    """Short reason for the log: an HTTP code, or what went wrong with the connection."""
+    if getattr(e, 'code', ''):
+        return str(e.code)
+    r = getattr(e, 'reason', None)
+    if r is not None:
+        n = type(r).__name__
+        return {'gaierror': 'site address not found', 'TimeoutError': 'timed out', 'timeout': 'timed out',
+                'ConnectionRefusedError': 'connection refused', 'ConnectionResetError': 'connection cut by site'}.get(n, n + ' ' + str(r)[:60])
+    return type(e).__name__
 
 def slim(xml, max_items=30, max_bytes=150_000):
     """Keep the feed's own structure but drop full article bodies and extra items."""
@@ -91,7 +110,7 @@ def try_direct(src):
                 return src['id'], {'x': x, 'gn': False}, 'ok'
             last = 'empty feed'
         except Exception as e:
-            last = str(getattr(e, 'code', '') or type(e).__name__)
+            last = why(e)
     return src['id'], None, 'failed: ' + last
 
 def try_google(src):
@@ -106,7 +125,7 @@ def try_google(src):
                     return {'x': x, 'gn': True}, 'ok via Google News' + label
                 break  # empty: try the wider window
             except Exception as e:
-                last = 'Google News ' + str(getattr(e, 'code', '') or type(e).__name__)
+                last = 'Google News ' + why(e)
                 if getattr(e, 'code', '') == 429:
                     time.sleep(8 * (tries + 1))
                     continue
@@ -125,11 +144,26 @@ def scrape_home(src, prev):
     A headline keeps the time it was first seen, taken from the copy the app already has."""
     last = 'no home page'
     for home in src.get('homes') or []:
+        # first the usual feed addresses a site may have without advertising them
+        for path in ('feed/', 'rss/', 'rss.xml', 'feed.xml', 'index.xml'):
+            try:
+                x = slim(http(urllib.parse.urljoin(home, path)))
+                if x:
+                    return {'x': x, 'gn': False}, 'ok via ' + path
+            except Exception:
+                pass
         try:
             page = http(home)
         except Exception as e:
-            last = 'home page ' + str(getattr(e, 'code', '') or type(e).__name__)
-            continue
+            last = 'home page ' + why(e)
+            # also try the address with/without www
+            u = urllib.parse.urlparse(home)
+            alt = u._replace(netloc=u.netloc[4:] if u.netloc.startswith('www.') else 'www.' + u.netloc).geturl()
+            try:
+                page = http(alt)
+                home = alt
+            except Exception:
+                continue
         base = urllib.parse.urlparse(home)
         seen, items = set(), []
         for href, inner in re.findall(r'<a\b[^>]*?href=["\']([^"\'#]+)["\'][^>]*>([\s\S]*?)</a>', page, re.I):
