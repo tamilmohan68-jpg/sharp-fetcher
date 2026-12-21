@@ -1,1 +1,28 @@
 
+name: Sharp fetcher
+on:
+  schedule:
+    - cron: '7,37 * * * *'   # every 30 minutes
+  workflow_dispatch:          # lets you press "Run workflow" by hand
+permissions:
+  contents: write             # only used by the keep-alive step
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch papers and send them to Sharp
+        run: python3 fetch.py
+        env:
+          SHARP_URL: https://sharp.tamilmohan68.workers.dev
+          SHARP_KEY: ${{ secrets.SHARP_KEY }}
+      - name: Keep the schedule alive (GitHub pauses idle public repos after 60 days)
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt 2592000 ]; then
+            git config user.name "sharp-bot"
+            git config user.email "sharp-bot@users.noreply.github.com"
+            git commit --allow-empty -m "keep alive"
+            git push
+          fi
