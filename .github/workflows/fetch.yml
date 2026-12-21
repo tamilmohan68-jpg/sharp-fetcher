@@ -1,5 +1,4 @@
-
-name: Sharp fetcher
+name: Sharp and Vazhi fetcher
 on:
   schedule:
     - cron: '7,37 * * * *'   # every 30 minutes
@@ -9,7 +8,7 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
       - name: Fetch papers and send them to Sharp
@@ -17,6 +16,12 @@ jobs:
         env:
           SHARP_URL: https://sharp.tamilmohan68.workers.dev
           SHARP_KEY: ${{ secrets.SHARP_KEY }}
+      - name: Fetch Tamil papers and send them to Vazhi
+        if: always()            # runs even if the Sharp step had a problem
+        run: python3 fetch.py
+        env:
+          SHARP_URL: https://vazhi.tamilmohan68.workers.dev
+          SHARP_KEY: ${{ secrets.VAZHI_KEY }}
       - name: Keep the schedule alive (GitHub pauses idle public repos after 60 days)
         run: |
           last=$(git log -1 --format=%ct)
