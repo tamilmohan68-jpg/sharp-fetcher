@@ -2,27 +2,27 @@
 # Collects the newspapers and sends them to the app (Sharp or Vazhi, set by SHARP_URL).
 # Order for each paper: its own feed -> Google News -> headlines read from its home page.
 # Logs only show counts and paper names, never what anyone follows.
-import concurrent.futures as cf, html, json, os, re, ssl, time, urllib.error, urllib.parse, urllib.request
+import calendar, concurrent.futures as cf, html, json, os, re, ssl, time, urllib.error, urllib.parse, urllib.request
 from email.utils import formatdate, parsedate_to_datetime
 
 APP = os.environ['SHARP_URL'].rstrip('/')
 KEY = os.environ['SHARP_KEY']
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 
-def http(url, body=None, timeout=25):
+def http(url, body=None, timeout=25, limit=4_000_000):
     h = {'user-agent': UA, 'accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*', 'accept-language': 'en-US,en;q=0.8'}
     if body is not None:
         h = {'x-key': KEY, 'content-type': 'application/json', 'user-agent': 'sharp-fetcher'}
     req = urllib.request.Request(url, data=body, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read(4_000_000).decode('utf-8', 'replace')
+            return r.read(limit).decode('utf-8', 'replace')
     except urllib.error.URLError as e:
         # Many small news sites forget part of their security certificate. Browsers cope; Python refuses.
         # For reading a public newspaper page (nothing is sent) we accept it, but never when sending to the app.
         if body is None and isinstance(getattr(e, 'reason', None), ssl.SSLCertVerificationError):
             with urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as r:
-                return r.read(4_000_000).decode('utf-8', 'replace')
+                return r.read(limit).decode('utf-8', 'replace')
         raise
 
 def why(e):
@@ -211,6 +211,54 @@ def from_youtube(src):
     except Exception as e:
         return None, 'YouTube ' + why(e)
 
+def update_archive(src):
+    """Every article a paper has ever published (May 17 Kural), from its WordPress API: titles, links, dates only.
+    The first run collects everything since the start; later runs only add new articles."""
+    api = src['archive']
+    try:
+        req = urllib.request.Request(APP + '/api/archive?id=' + src['id'], headers={'user-agent': 'sharp-fetcher'})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            old = json.loads(r.read().decode('utf-8', 'replace'))
+    except Exception:
+        old = {}
+    base = old.get('base') or re.sub(r'wp-json/.*$', '', api)
+    items = {it[0]: it for it in old.get('items') or []}
+    full = not items
+    added = 0
+    for page in range(1, 400 if full else 6):
+        url = api + ('&' if '?' in api else '?') + 'per_page=100&page=%d&orderby=date&order=desc&_fields=link,title,date_gmt' % page
+        try:
+            posts = json.loads(http(url, timeout=60, limit=40_000_000))
+        except Exception as e:
+            if page == 1:
+                return 'archive: ' + why(e)
+            break  # past the last page
+        if not isinstance(posts, list) or not posts:
+            break
+        new_here = 0
+        for p in posts:
+            link = p.get('link') or ''
+            if not link.startswith(base):
+                continue
+            slug = link[len(base):]
+            title = html.unescape(re.sub(r'<[^>]+>', '', (p.get('title') or {}).get('rendered', ''))).strip()
+            try:
+                ts = calendar.timegm(time.strptime(p.get('date_gmt', '')[:19], '%Y-%m-%dT%H:%M:%S'))
+            except Exception:
+                continue
+            if title and slug not in items:
+                items[slug] = [slug, title[:300], ts]
+                new_here += 1
+        added += new_here
+        if not full and new_here == 0:
+            break  # reached articles we already have
+        time.sleep(0.5)
+    if added:
+        blob = json.dumps({'t': int(time.time() * 1000), 'base': base,
+                           'items': sorted(items.values(), key=lambda x: -x[2])}, ensure_ascii=False, separators=(',', ':')).encode()
+        http(APP + '/api/ingest-archive?id=' + src['id'], body=blob, timeout=120)
+    return 'archive: %d articles (%d new)' % (len(items), added)
+
 def previous_times():
     """Times of headlines read from home pages on earlier runs, so they don't look new every 30 minutes."""
     try:
@@ -266,6 +314,9 @@ def main():
     for q in job['queries']:
         qres.append(fetch_query(q))
         time.sleep(1.5)
+    for src in job['sources']:
+        if src.get('archive'):
+            print(src['id'], update_archive(src))
     feeds = {i: f for i, f, _ in res if f}
     report = {i: r for i, _, r in res}
     news = {q: items for q, items in qres if items is not None}
