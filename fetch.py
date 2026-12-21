@@ -1,7 +1,9 @@
-# Sharp fetcher: runs on GitHub every 30 minutes.
-# Collects the newspapers that block Cloudflare and sends them to the Sharp app.
+# Sharp / Vazhi fetcher: runs on GitHub every 30 minutes.
+# Collects the newspapers and sends them to the app (Sharp or Vazhi, set by SHARP_URL).
+# Order for each paper: its own feed -> Google News -> headlines read from its home page.
 # Logs only show counts and paper names, never what anyone follows.
 import concurrent.futures as cf, html, json, os, re, time, urllib.parse, urllib.request
+from email.utils import formatdate, parsedate_to_datetime
 
 APP = os.environ['SHARP_URL'].rstrip('/')
 KEY = os.environ['SHARP_KEY']
@@ -38,6 +40,41 @@ def gn_fallback(src):
     q = urllib.parse.quote(f'site:{host} when:2d')
     return f'https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en'
 
+def with_history(url, first, days):
+    """For papers kept for months (May 17): walk the WordPress feed pages (?paged=2, 3, ...) back `days` days."""
+    items = re.findall(r'<item[\s>][\s\S]*?</item>', first)
+    if not items:
+        return None
+    head = first[:first.find(items[0])]
+    tail = first[first.rfind(items[-1]) + len(items[-1]):]
+    cutoff = time.time() - days * 86400
+    def when(it):
+        d = re.search(r'<pubDate>([^<]+)</pubDate>', it)
+        try:
+            return parsedate_to_datetime(d.group(1)).timestamp() if d else 0
+        except Exception:
+            return 0
+    for page in range(2, 40):
+        if not items or when(items[-1]) < cutoff:
+            break
+        try:
+            more = re.findall(r'<item[\s>][\s\S]*?</item>', http(url + ('&' if '?' in url else '?') + 'paged=%d' % page))
+        except Exception:
+            break
+        if not more:
+            break
+        items += more
+        time.sleep(0.5)
+    seen, keep = set(), []
+    for it in items:
+        link = re.search(r'<link>([^<]+)</link>', it)
+        k = link.group(1) if link else it[:200]
+        if k in seen or when(it) < cutoff:
+            continue
+        seen.add(k)
+        keep.append(re.sub(r'<content:encoded>[\s\S]*?</content:encoded>', '', it))
+    return head + ''.join(keep[:600]) + tail if keep else None
+
 def try_direct(src):
     """Phase 1 (in parallel): the paper's own feed addresses."""
     last = 'no feed address'
@@ -45,6 +82,10 @@ def try_direct(src):
         if 'news.google.com' in url:
             continue
         try:
+            if src.get('history'):
+                x = with_history(url, http(url), src['history'])
+                if x:
+                    return src['id'], {'x': x, 'gn': False}, 'ok (%d articles)' % x.count('<item')
             x = slim(http(url))
             if x:
                 return src['id'], {'x': x, 'gn': False}, 'ok'
@@ -73,6 +114,70 @@ def try_google(src):
         time.sleep(2)
     return None, 'failed: ' + last
 
+SKIP_PATH = re.compile(r'/(category|categories|tag|tags|author|page|section|topic|topics|search|login|subscribe|epaper|e-paper|about|contact|privacy|terms|videos?|photos?|gallery|live-tv|web-stories)(/|$)', re.I)
+
+def _root(host):
+    p = (host or '').lower().split('.')
+    return '.'.join(p[-3:] if re.search(r'\.(co|com|org|net|gov|ac)\.[a-z]{2}$', host or '') else p[-2:])
+
+def scrape_home(src, prev):
+    """Phase 3: read headlines straight from the paper's home page (for sites with no feed and nothing on Google News).
+    A headline keeps the time it was first seen, taken from the copy the app already has."""
+    last = 'no home page'
+    for home in src.get('homes') or []:
+        try:
+            page = http(home)
+        except Exception as e:
+            last = 'home page ' + str(getattr(e, 'code', '') or type(e).__name__)
+            continue
+        base = urllib.parse.urlparse(home)
+        seen, items = set(), []
+        for href, inner in re.findall(r'<a\b[^>]*?href=["\']([^"\'#]+)["\'][^>]*>([\s\S]*?)</a>', page, re.I):
+            text = html.unescape(re.sub(r'<[^>]+>', ' ', inner))
+            text = re.sub(r'\s+', ' ', text).strip()
+            if len(text) < 20 or len(re.findall(r'[\u0B80-\u0BFF]', text)) < 10:
+                continue
+            url = urllib.parse.urljoin(home, html.unescape(href))
+            u = urllib.parse.urlparse(url)
+            if u.scheme not in ('http', 'https') or _root(u.hostname) != _root(base.hostname):
+                continue
+            if len(u.path.strip('/')) < 12 or SKIP_PATH.search(u.path) or url in seen:
+                continue
+            seen.add(url)
+            items.append((text[:220], url))
+            if len(items) >= 30:
+                break
+        if len(items) < 3:
+            last = 'home page had no headlines'
+            continue
+        now = time.time()
+        out = ['<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>%s</title>' % html.escape(src['id'])]
+        for n, (t, url) in enumerate(items):
+            ts = prev.get(url) or (now - n * 60)  # new headlines: newest-first order of the page
+            out.append('<item><title>%s</title><link>%s</link><pubDate>%s</pubDate></item>' % (html.escape(t), html.escape(url), formatdate(ts)))
+        out.append('</channel></rss>')
+        return {'x': ''.join(out), 'gn': False, 'home': True}, 'ok via home page'
+    return None, 'failed: ' + last
+
+def previous_times():
+    """Times of headlines read from home pages on earlier runs, so they don't look new every 30 minutes."""
+    try:
+        req = urllib.request.Request(APP + '/api/relay-all', headers={'user-agent': 'sharp-fetcher'})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            old = json.loads(r.read().decode('utf-8', 'replace'))
+    except Exception:
+        return {}
+    times = {}
+    for f in (old.get('feeds') or {}).values():
+        if not f.get('home'):
+            continue
+        for link, date in re.findall(r'<link>([^<]+)</link><pubDate>([^<]+)</pubDate>', f.get('x', '')):
+            try:
+                times[html.unescape(link)] = parsedate_to_datetime(date).timestamp()
+            except Exception:
+                pass
+    return times
+
 def fetch_query(q):
     try:
         xml = http(q['url'])
@@ -90,12 +195,16 @@ def fetch_query(q):
 def main():
     job = json.loads(_get_list())
     t0 = time.time()
+    prev = previous_times() if any(x.get('homes') for x in job['sources']) else {}
     with cf.ThreadPoolExecutor(8) as pool:
         res = list(pool.map(try_direct, job['sources']))
     by_id = {x['id']: x for x in job['sources']}
     for n, (i, f, r) in enumerate(res):
         if f is None:
             f2, r2 = try_google(by_id[i])
+            if f2 is None and by_id[i].get('homes'):
+                f3, r3 = scrape_home(by_id[i], prev)
+                f2, r2 = (f3, r3) if f3 else (None, r2 + '; ' + r3)
             res[n] = (i, f2, r2 if f2 else r + '; ' + r2)
             time.sleep(1.5)
     qres = []
