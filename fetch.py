@@ -153,7 +153,7 @@ def scrape_home(src, prev):
             except Exception:
                 pass
         try:
-            page = http(home)
+            page = http(home, timeout=45)  # some home pages are slow
         except Exception as e:
             last = 'home page ' + why(e)
             # also try the address with/without www
@@ -192,6 +192,24 @@ def scrape_home(src, prev):
         out.append('</channel></rss>')
         return {'x': ''.join(out), 'gn': False, 'home': True}, 'ok via home page'
     return None, 'failed: ' + last
+
+def from_youtube(src):
+    """For TV channels whose website shows no headlines: the channel's own YouTube video list (a public feed)."""
+    handle = src.get('yt')
+    if not handle:
+        return None, ''
+    try:
+        page = http('https://www.youtube.com/' + handle + '/videos', timeout=30)
+        m = re.search(r'"(?:channelId|externalId)":"(UC[\w-]{22})"', page) or re.search(r'channel/(UC[\w-]{22})', page)
+        if not m:
+            return None, 'YouTube channel not found'
+        x = http('https://www.youtube.com/feeds/videos.xml?channel_id=' + m.group(1))
+        x = re.sub(r'<media:group>[\s\S]*?</media:group>', '', x)  # drop video descriptions
+        if '<entry' in x:
+            return {'x': x, 'gn': False}, 'ok via YouTube'
+        return None, 'YouTube had nothing'
+    except Exception as e:
+        return None, 'YouTube ' + why(e)
 
 def previous_times():
     """Times of headlines read from home pages on earlier runs, so they don't look new every 30 minutes."""
@@ -236,6 +254,9 @@ def main():
     for n, (i, f, r) in enumerate(res):
         if f is None:
             f2, r2 = try_google(by_id[i])
+            if f2 is None and by_id[i].get('yt'):
+                fy, ry = from_youtube(by_id[i])
+                f2, r2 = (fy, ry) if fy else (None, r2 + '; ' + ry)
             if f2 is None and by_id[i].get('homes'):
                 f3, r3 = scrape_home(by_id[i], prev)
                 f2, r2 = (f3, r3) if f3 else (None, r2 + '; ' + r3)
